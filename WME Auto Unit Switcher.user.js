@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Auto Unit Switcher
 // @namespace    https://github.com/
-// @version      1.0.12-beta.5
+// @version      1.0.14-beta.1
 // @description  Automatically switches WME units between Metric and Imperial.
 // @author       Thynamelessone
 // @match        https://www.waze.com/*editor*
@@ -20,7 +20,7 @@
 
     const SCRIPT_ID = "WME AUS";
     const SCRIPT_NAME = "WME Auto Unit Switcher";
-    const updateMessage = "Fix bug where speed limit may be changed upon unit switch.";
+    const updateMessage = "Performance Improvements";
     const USERSCRIPT_URL = "https://greasyfork.org/en/scripts/607137-wme-auto-unit-switcher";
 
     const STORAGE_KEY = 'wme_auto_unit_switcher_country_rules_v2';
@@ -33,6 +33,13 @@
     const TARGET_ELEMENT_SELECTORS = [
         'wz-subhead3',
         '.length-attribute .value'
+    ].join(',');
+
+    const SHADOW_HOST_SELECTORS = [
+        'wz-subhead3',
+        '[class*="length"]',
+        '[class*="unit"]',
+        '[class*="panel"]'
     ].join(',');
 
     // 64x64 inline SVG ruler icon for WME Studio's script bar
@@ -66,8 +73,17 @@
     let multiUnitObserverInitialized = false;
     let permalinkGuardTimer = null;
     let reselectTimer = null;
+    let multiUnitFlushTimer = null;
     let isSwitchingUnits = false;
+    let isApplyingBadges = false;
+    let sidebarTabPane = null;
+    let isSidebarTabVisible = false;
+    let countryListDirty = true;
+
     const observedShadowRoots = new WeakSet();
+    const knownShadowRoots = new Set();
+    const trackedBadgeElements = new Set();
+    const pendingBadgeElements = new Set();
 
     function getDisplayName() {
         return (SCRIPT_NAME && SCRIPT_NAME.trim()) || (typeof GM_info !== 'undefined' && GM_info.script.name) || 'WME Auto Unit Switcher';
@@ -247,30 +263,24 @@
 
         try {
             const loadedCountries = sdk.DataModel.Countries.getAll() || [];
-            loadedCountries.forEach(c => {
+            for (let i = 0; i < loadedCountries.length; i++) {
+                const c = loadedCountries[i];
                 if (c && setCachedCountryName(c.id, c.name, true)) {
                     updated = true;
                 }
-            });
+            }
         } catch (_) {}
 
-        const idsToCheck = new Set([...countryRules.keys(), ...customRuleIds]);
         if (scanAllSdkIds && !sdkCatalogScanned && sdk.DataModel.Countries.getById) {
             for (let id = 1; id <= 400; id++) {
-                idsToCheck.add(id);
-            }
-            sdkCatalogScanned = true;
-        }
-
-        if (sdk.DataModel.Countries.getById) {
-            idsToCheck.forEach(id => {
                 try {
                     const c = sdk.DataModel.Countries.getById({ countryId: id });
                     if (c && setCachedCountryName(c.id, c.name, true)) {
                         updated = true;
                     }
                 } catch (_) {}
-            });
+            }
+            sdkCatalogScanned = true;
         }
 
         if (updated) {
@@ -290,6 +300,10 @@
                 }
             } catch (_) {}
 
+            if (cachedCountryNames.has(countryId)) {
+                return cachedCountryNames.get(countryId);
+            }
+
             try {
                 if (sdk.DataModel.Countries.getById) {
                     const c = sdk.DataModel.Countries.getById({ countryId });
@@ -297,15 +311,6 @@
                         setCachedCountryName(countryId, c.name, true);
                         return c.name.trim();
                     }
-                }
-            } catch (_) {}
-
-            try {
-                const all = sdk.DataModel.Countries.getAll() || [];
-                const found = all.find(c => c && c.id === countryId);
-                if (found && isValidCountryName(found.name)) {
-                    setCachedCountryName(countryId, found.name, true);
-                    return found.name.trim();
                 }
             } catch (_) {}
         }
@@ -317,40 +322,46 @@
     }
 
     function resolveCountryInput(rawInput) {
-        cacheLoadedCountryNames(true);
+        cacheLoadedCountryNames(false);
         const query = (rawInput || '').trim();
         if (!query || /^\d+$/.test(query)) return null;
 
-        const lowerQuery = query.toLowerCase();
-        const allEntries = Array.from(cachedCountryNames.entries());
+        const searchInCache = () => {
+            const lowerQuery = query.toLowerCase();
+            const allEntries = Array.from(cachedCountryNames.entries());
 
-        const exactMatches = allEntries
-            .filter(([, name]) => name.toLowerCase() === lowerQuery)
-            .sort((a, b) => a[0] - b[0]);
-        if (exactMatches.length > 0) {
-            return { id: exactMatches[0][0], name: exactMatches[0][1] };
+            const exact = allEntries
+                .filter(([, name]) => name.toLowerCase() === lowerQuery)
+                .sort((a, b) => a[0] - b[0]);
+            if (exact.length > 0) return { id: exact[0][0], name: exact[0][1] };
+
+            const prefix = allEntries
+                .filter(([, name]) => name.toLowerCase().startsWith(lowerQuery))
+                .sort((a, b) => a[1].length - b[1].length || a[0] - b[0]);
+            if (prefix.length > 0) return { id: prefix[0][0], name: prefix[0][1] };
+
+            const partial = allEntries
+                .filter(([, name]) => name.toLowerCase().includes(lowerQuery))
+                .sort((a, b) => a[1].length - b[1].length || a[0] - b[0]);
+            if (partial.length > 0) return { id: partial[0][0], name: partial[0][1] };
+
+            return null;
+        };
+
+        const cachedMatch = searchInCache();
+        if (cachedMatch) return cachedMatch;
+
+        // Lazy one-time catalog scan only when user submits an unmatched name
+        if (!sdkCatalogScanned) {
+            cacheLoadedCountryNames(true);
+            return searchInCache();
         }
-
-        const prefixMatches = allEntries
-            .filter(([, name]) => name.toLowerCase().startsWith(lowerQuery))
-            .sort((a, b) => a[1].length - b[1].length || a[0] - b[0]);
-        if (prefixMatches.length > 0) {
-            return { id: prefixMatches[0][0], name: prefixMatches[0][1] };
-        }
-
-        const partialMatches = allEntries
-            .filter(([, name]) => name.toLowerCase().includes(lowerQuery))
-            .sort((a, b) => a[1].length - b[1].length || a[0] - b[0]);
-        if (partialMatches.length > 0) {
-            return { id: partialMatches[0][0], name: partialMatches[0][1] };
-        }
-
         return null;
     }
 
     function updateCountryDatalist(datalistEl, rawQuery) {
         if (!datalistEl) return;
-        cacheLoadedCountryNames(true);
+        cacheLoadedCountryNames(false);
         const query = (rawQuery || '').trim().toLowerCase();
 
         if (!query) {
@@ -361,10 +372,7 @@
         const allValidEntries = Array.from(cachedCountryNames.entries())
             .filter(([, name]) => isValidCountryName(name));
 
-        const isExactCountrySelected = allValidEntries.some(
-            ([, name]) => name.toLowerCase() === query
-        );
-        if (isExactCountrySelected) {
+        if (allValidEntries.some(([, name]) => name.toLowerCase() === query)) {
             datalistEl.innerHTML = '';
             return;
         }
@@ -378,6 +386,7 @@
             });
 
         datalistEl.innerHTML = matches
+            .slice(0, 30)
             .map(([, name]) => `<option value="${name}"></option>`)
             .join('');
     }
@@ -493,6 +502,20 @@
         return null;
     }
 
+    function registerShadowRootsIn(rootNode) {
+        if (!rootNode || typeof rootNode.querySelectorAll !== 'function') return;
+        if (rootNode.nodeType === Node.ELEMENT_NODE && rootNode.shadowRoot) {
+            knownShadowRoots.add(rootNode.shadowRoot);
+            observeRootForMultiUnit(rootNode.shadowRoot);
+        }
+        rootNode.querySelectorAll(SHADOW_HOST_SELECTORS).forEach((el) => {
+            if (el.shadowRoot) {
+                knownShadowRoots.add(el.shadowRoot);
+                observeRootForMultiUnit(el.shadowRoot);
+            }
+        });
+    }
+
     function collectTargetElementsInSubtree(rootNode, resultSet) {
         if (!rootNode) return;
         if (rootNode.nodeType === Node.ELEMENT_NODE && rootNode.id === 'wme-aus-container') return;
@@ -503,18 +526,43 @@
                     resultSet.add(el);
                 }
             });
-            rootNode.querySelectorAll('*').forEach((el) => {
-                if (el.shadowRoot) {
-                    observeRootForMultiUnit(el.shadowRoot);
-                    collectTargetElementsInSubtree(el.shadowRoot, resultSet);
-                }
-            });
+            registerShadowRootsIn(rootNode);
         }
 
         if (rootNode.nodeType === Node.ELEMENT_NODE && rootNode.shadowRoot) {
+            knownShadowRoots.add(rootNode.shadowRoot);
             observeRootForMultiUnit(rootNode.shadowRoot);
             collectTargetElementsInSubtree(rootNode.shadowRoot, resultSet);
         }
+    }
+
+    function flushPendingBadgeElements() {
+        multiUnitFlushTimer = null;
+        if (isApplyingBadges || pendingBadgeElements.size === 0) return;
+
+        if (!isMultiUnitActiveForCurrentCountry()) {
+            pendingBadgeElements.clear();
+            clearMultiUnitNodes();
+            return;
+        }
+
+        const batch = Array.from(pendingBadgeElements);
+        pendingBadgeElements.clear();
+
+        isApplyingBadges = true;
+        try {
+            for (let i = 0; i < batch.length; i++) {
+                processTargetElement(batch[i]);
+            }
+        } finally {
+            isApplyingBadges = false;
+        }
+    }
+
+    function scheduleBadgeBatch(elements) {
+        elements.forEach((el) => pendingBadgeElements.add(el));
+        if (multiUnitFlushTimer) return;
+        multiUnitFlushTimer = setTimeout(flushPendingBadgeElements, 60);
     }
 
     function observeRootForMultiUnit(rootNode) {
@@ -522,11 +570,12 @@
         observedShadowRoots.add(rootNode);
 
         const observer = new MutationObserver((mutations) => {
-            if (!isMultiUnitActiveForCurrentCountry()) return;
+            if (isApplyingBadges || !isMultiUnitActiveForCurrentCountry()) return;
 
             const elementsToCheck = new Set();
 
-            for (const mutation of mutations) {
+            for (let i = 0; i < mutations.length; i++) {
+                const mutation = mutations[i];
                 const matchedFromTarget = findMatchingTargetElement(mutation.target);
                 if (matchedFromTarget) {
                     elementsToCheck.add(matchedFromTarget);
@@ -540,17 +589,20 @@
                             }
                         });
                     }
-                    mutation.addedNodes.forEach((node) => {
+                    for (let j = 0; j < mutation.addedNodes.length; j++) {
+                        const node = mutation.addedNodes[j];
                         const matchedAdded = findMatchingTargetElement(node);
                         if (matchedAdded) elementsToCheck.add(matchedAdded);
                         if (node.nodeType === Node.ELEMENT_NODE) {
                             collectTargetElementsInSubtree(node, elementsToCheck);
                         }
-                    });
+                    }
                 }
             }
 
-            elementsToCheck.forEach(processTargetElement);
+            if (elementsToCheck.size > 0) {
+                scheduleBadgeBatch(elementsToCheck);
+            }
         });
 
         observer.observe(rootNode, {
@@ -567,23 +619,34 @@
     }
 
     function clearMultiUnitNodes() {
-        const removeInRoot = (root) => {
-            if (!root) return;
-            root.querySelectorAll('.wme-aus-extra-unit').forEach(el => el.remove());
-            root.querySelectorAll('[data-wme-aus-val]').forEach(el => {
+        isApplyingBadges = true;
+        try {
+            trackedBadgeElements.forEach((el) => {
+                if (!el || !el.isConnected) return;
+                el.querySelectorAll('.wme-aus-extra-unit').forEach(badge => badge.remove());
                 delete el.dataset.wmeAusVal;
             });
-            root.querySelectorAll('*').forEach(el => {
-                if (el.shadowRoot) removeInRoot(el.shadowRoot);
-            });
-        };
-        removeInRoot(document.body);
+            trackedBadgeElements.clear();
+
+            const removeInRoot = (root) => {
+                if (!root) return;
+                root.querySelectorAll('.wme-aus-extra-unit').forEach(el => el.remove());
+                root.querySelectorAll('[data-wme-aus-val]').forEach(el => {
+                    delete el.dataset.wmeAusVal;
+                });
+            };
+            removeInRoot(document.body);
+            knownShadowRoots.forEach(removeInRoot);
+        } finally {
+            isApplyingBadges = false;
+        }
     }
 
     function removeBadgeFromElement(el) {
         if (!el) return;
         el.querySelectorAll('.wme-aus-extra-unit').forEach(badge => badge.remove());
         delete el.dataset.wmeAusVal;
+        trackedBadgeElements.delete(el);
     }
 
     function processTargetElement(el) {
@@ -591,13 +654,14 @@
         if (el.id === 'wme-aus-container' || (el.closest && el.closest('#wme-aus-container'))) return;
 
         let rawText = '';
-        el.childNodes.forEach(child => {
+        for (let i = 0; i < el.childNodes.length; i++) {
+            const child = el.childNodes[i];
             if (child.nodeType === Node.TEXT_NODE) {
                 rawText += child.nodeValue;
             } else if (child.nodeType === Node.ELEMENT_NODE && !child.classList.contains('wme-aus-extra-unit')) {
                 rawText += child.textContent;
             }
-        });
+        }
 
         const trimmedText = rawText.trim();
         const match = trimmedText.match(/^(\d[\d,]*\.?\d*)\s*(ft|feet|m|meters?|metres?)\b/i);
@@ -618,7 +682,10 @@
         const stateKey = `${isFeet ? 'ft' : 'm'}:${numericVal}`;
 
         let badge = el.querySelector('.wme-aus-extra-unit');
-        if (el.dataset.wmeAusVal === stateKey && badge) return;
+        if (el.dataset.wmeAusVal === stateKey && badge) {
+            trackedBadgeElements.add(el);
+            return;
+        }
         el.dataset.wmeAusVal = stateKey;
 
         if (!badge) {
@@ -629,6 +696,7 @@
         }
 
         badge.textContent = isFeet ? formatConversionFromFeet(numericVal) : formatConversionFromMeters(numericVal);
+        trackedBadgeElements.add(el);
     }
 
     function updateMultiUnitNodes() {
@@ -639,7 +707,14 @@
 
         const targetElements = new Set();
         collectTargetElementsInSubtree(document.body, targetElements);
-        targetElements.forEach(processTargetElement);
+        knownShadowRoots.forEach((root) => collectTargetElementsInSubtree(root, targetElements));
+
+        isApplyingBadges = true;
+        try {
+            targetElements.forEach(processTargetElement);
+        } finally {
+            isApplyingBadges = false;
+        }
     }
 
     // --- WME Studio Theme-Aware CSS (with full fallbacks) ---
@@ -921,9 +996,12 @@
     }
 
     function onMapUpdate() {
-        cacheLoadedCountryNames();
+        cacheLoadedCountryNames(false);
         checkAndSetUnits();
-        refreshCountryListUI();
+        countryListDirty = true;
+        if (isSidebarTabVisible && sidebarTabPane) {
+            refreshCountryListUI(sidebarTabPane);
+        }
         updateMultiUnitNodes();
     }
 
@@ -960,7 +1038,6 @@
             return;
         }
 
-        // If a permalink opened with a segment already selected, let WME finish initial selection mount first
         if (!force && lastCountryId === null && hasSelectedSegments()) {
             if (!permalinkGuardTimer) {
                 permalinkGuardTimer = setTimeout(() => {
@@ -1083,6 +1160,7 @@
         globalMultiChk.addEventListener('change', (e) => {
             globalMultiUnit = e.target.checked;
             saveSettings();
+            countryListDirty = true;
             refreshCountryListUI(container);
             if (isMultiUnitActiveForCurrentCountry()) {
                 updateMultiUnitNodes();
@@ -1111,6 +1189,7 @@
                 addInput.value = '';
                 countryDatalist.innerHTML = '';
                 addInput.classList.remove('wme-aus-input-error');
+                countryListDirty = true;
                 refreshCountryListUI(container);
                 checkAndSetUnits(true);
             } else {
@@ -1131,6 +1210,7 @@
             globalMultiUnit = true;
             globalMultiChk.checked = true;
             saveSettings();
+            countryListDirty = true;
             refreshCountryListUI(container);
             checkAndSetUnits(true);
             if (isMultiUnitActiveForCurrentCountry()) {
@@ -1140,7 +1220,7 @@
             }
         });
 
-        refreshCountryListUI(container);
+        refreshCountryListUI(container, true);
         const topCountry = sdk.DataModel.Countries.getTopCountry();
         if (topCountry) {
             const isImp = getRuleForCountry(topCountry.id).unit === 'imperial';
@@ -1153,6 +1233,7 @@
     async function registerSidebarTab(displayName) {
         try {
             const { tabLabel, tabPane } = await sdk.Sidebar.registerScriptTab();
+            sidebarTabPane = tabPane;
 
             tabLabel.innerText = 'Auto Units';
             tabLabel.title = `${displayName} Settings`;
@@ -1163,28 +1244,38 @@
             }
 
             const mount = () => {
-                if (!tabPane) return;
+                if (!tabPane) return false;
                 if (!tabPane.querySelector('#wme-aus-container')) {
                     tabPane.appendChild(buildUIElement(displayName));
                 }
+                return true;
             };
 
-            mount();
-
-            const observer = new MutationObserver(mount);
-            observer.observe(document.body, { childList: true, subtree: true });
+            if (!mount()) {
+                const observer = new MutationObserver(() => {
+                    if (mount()) observer.disconnect();
+                });
+                observer.observe(document.body, { childList: true, subtree: true });
+            }
 
             tabLabel.addEventListener('click', () => {
                 mount();
-                cacheLoadedCountryNames();
-                refreshCountryListUI(tabPane);
+                isSidebarTabVisible = true;
+                cacheLoadedCountryNames(false);
+                refreshCountryListUI(tabPane, true);
             });
+
+            document.addEventListener('click', (e) => {
+                if (!tabLabel.contains(e.target) && tabPane && !tabPane.contains(e.target)) {
+                    isSidebarTabVisible = false;
+                }
+            }, { passive: true });
         } catch (err) {
             console.error(`${displayName}: Error registering SDK sidebar tab:`, err);
         }
     }
 
-    function updateStatusBanner(countryName, isImperial, root = document) {
+    function updateStatusBanner(countryName, isImperial, root = sidebarTabPane || document) {
         const statusEl = root.querySelector('#wme-aus-status');
         if (statusEl) {
             const multiLabel = isMultiUnitActiveForCurrentCountry()
@@ -1194,34 +1285,21 @@
         }
     }
 
-    function refreshCountryListUI(root = document) {
+    function refreshCountryListUI(root = sidebarTabPane || document, force = false) {
         const listContainer = root.querySelector('#wme-aus-country-list');
         if (!listContainer || !sdk) return;
-
-        listContainer.querySelectorAll('.wme-aus-country-row').forEach(row => {
-            const idAttr = parseInt(row.dataset.countryId, 10);
-            const nameAttr = row.dataset.countryName;
-            if (!isNaN(idAttr) && isValidCountryName(nameAttr)) {
-                setCachedCountryName(idAttr, nameAttr);
-            }
-        });
-
-        if (cacheLoadedCountryNames()) {
-            const inputEl = root.querySelector('#wme-aus-add-id');
-            if (inputEl && inputEl.value.trim()) {
-                updateCountryDatalist(root.querySelector('#wme-aus-country-datalist'), inputEl.value);
-            }
-        }
+        if (!force && !countryListDirty && listContainer.childElementCount > 0) return;
 
         const knownCountries = new Map();
         const loadedIds = new Set();
 
         const loadedCountries = sdk.DataModel.Countries.getAll() || [];
-        loadedCountries.forEach(c => {
+        for (let i = 0; i < loadedCountries.length; i++) {
+            const c = loadedCountries[i];
             if (c && typeof c.id === 'number') {
                 setCachedCountryName(c.id, c.name, true);
             }
-        });
+        }
 
         if (typeof activeCountryId === 'number') {
             loadedIds.add(activeCountryId);
@@ -1238,7 +1316,7 @@
             .filter(([id]) => loadedIds.has(id) || customRuleIds.has(id))
             .sort((a, b) => a[1].localeCompare(b[1]));
 
-        listContainer.innerHTML = '';
+        const fragment = document.createDocumentFragment();
         sortedEntries.forEach(([id, name]) => {
             const rule = getRuleForCountry(id);
             const currentUnit = rule.unit;
@@ -1282,7 +1360,8 @@
                 countryRules.set(id, { unit: newUnit, multiUnit: prev.multiUnit });
                 customRuleIds.add(id);
                 saveSettings();
-                refreshCountryListUI(root);
+                countryListDirty = true;
+                refreshCountryListUI(root, true);
                 checkAndSetUnits(true);
                 updateMultiUnitNodes();
             });
@@ -1295,7 +1374,8 @@
                     countryRules.set(id, { unit: prev.unit, multiUnit: e.target.checked });
                     customRuleIds.add(id);
                     saveSettings();
-                    refreshCountryListUI(root);
+                    countryListDirty = true;
+                    refreshCountryListUI(root, true);
                     if (id === activeCountryId) {
                         const topCountry = sdk.DataModel.Countries.getTopCountry();
                         if (topCountry) {
@@ -1320,14 +1400,18 @@
                     }
                     customRuleIds.delete(id);
                     saveSettings();
-                    refreshCountryListUI(root);
+                    countryListDirty = true;
+                    refreshCountryListUI(root, true);
                     checkAndSetUnits(true);
                     updateMultiUnitNodes();
                 });
             }
 
-            listContainer.appendChild(row);
+            fragment.appendChild(row);
         });
+
+        listContainer.replaceChildren(fragment);
+        countryListDirty = false;
     }
 
     bootstrap();
