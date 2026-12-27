@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Auto Unit Switcher
 // @namespace    https://github.com/
-// @version      1.0.14
+// @version      1.0.15-beta.1
 // @description  Automatically switches WME units between Metric and Imperial.
 // @author       Thynamelessone
 // @match        https://www.waze.com/*editor*
@@ -37,9 +37,8 @@
 
     const SHADOW_HOST_SELECTORS = [
         'wz-subhead3',
-        '[class*="length"]',
-        '[class*="unit"]',
-        '[class*="panel"]'
+        '.length-attribute',
+        '[class*="length-"]'
     ].join(',');
 
     // 64x64 inline SVG ruler icon for WME Studio's script bar
@@ -74,6 +73,7 @@
     let permalinkGuardTimer = null;
     let reselectTimer = null;
     let multiUnitFlushTimer = null;
+    let mapUpdateTimer = null;
     let isSwitchingUnits = false;
     let isApplyingBadges = false;
     let sidebarTabPane = null;
@@ -552,7 +552,9 @@
         isApplyingBadges = true;
         try {
             for (let i = 0; i < batch.length; i++) {
-                processTargetElement(batch[i]);
+                if (batch[i] && batch[i].isConnected) {
+                    processTargetElement(batch[i]);
+                }
             }
         } finally {
             isApplyingBadges = false;
@@ -576,27 +578,25 @@
 
             for (let i = 0; i < mutations.length; i++) {
                 const mutation = mutations[i];
-                const matchedFromTarget = findMatchingTargetElement(mutation.target);
-                if (matchedFromTarget) {
-                    elementsToCheck.add(matchedFromTarget);
+
+                if (mutation.type === 'characterData') {
+                    const matched = findMatchingTargetElement(mutation.target);
+                    if (matched) elementsToCheck.add(matched);
+                    continue;
                 }
 
-                if (mutation.type === 'childList') {
-                    if (mutation.target && typeof mutation.target.querySelectorAll === 'function') {
-                        mutation.target.querySelectorAll(TARGET_ELEMENT_SELECTORS).forEach((el) => {
-                            if (!el.closest || !el.closest('#wme-aus-container')) {
-                                elementsToCheck.add(el);
-                            }
-                        });
-                    }
-                    for (let j = 0; j < mutation.addedNodes.length; j++) {
-                        const node = mutation.addedNodes[j];
-                        const matchedAdded = findMatchingTargetElement(node);
-                        if (matchedAdded) elementsToCheck.add(matchedAdded);
-                        if (node.nodeType === Node.ELEMENT_NODE) {
-                            collectTargetElementsInSubtree(node, elementsToCheck);
-                        }
-                    }
+                const matchedTarget = findMatchingTargetElement(mutation.target);
+                if (matchedTarget) elementsToCheck.add(matchedTarget);
+
+                const added = mutation.addedNodes;
+                for (let j = 0; j < added.length; j++) {
+                    const node = added[j];
+                    if (node.nodeType !== Node.ELEMENT_NODE) continue;
+                    if (node.id === 'wme-aus-container' || (node.closest && node.closest('#wme-aus-container'))) continue;
+
+                    const matchedAdded = findMatchingTargetElement(node);
+                    if (matchedAdded) elementsToCheck.add(matchedAdded);
+                    collectTargetElementsInSubtree(node, elementsToCheck);
                 }
             }
 
@@ -636,7 +636,13 @@
                 });
             };
             removeInRoot(document.body);
-            knownShadowRoots.forEach(removeInRoot);
+            knownShadowRoots.forEach((root) => {
+                if (root && root.host && root.host.isConnected) {
+                    removeInRoot(root);
+                } else {
+                    knownShadowRoots.delete(root);
+                }
+            });
         } finally {
             isApplyingBadges = false;
         }
@@ -707,7 +713,13 @@
 
         const targetElements = new Set();
         collectTargetElementsInSubtree(document.body, targetElements);
-        knownShadowRoots.forEach((root) => collectTargetElementsInSubtree(root, targetElements));
+        knownShadowRoots.forEach((root) => {
+            if (root && root.host && root.host.isConnected) {
+                collectTargetElementsInSubtree(root, targetElements);
+            } else {
+                knownShadowRoots.delete(root);
+            }
+        });
 
         isApplyingBadges = true;
         try {
@@ -996,13 +1008,17 @@
     }
 
     function onMapUpdate() {
-        cacheLoadedCountryNames(false);
-        checkAndSetUnits();
-        countryListDirty = true;
-        if (isSidebarTabVisible && sidebarTabPane) {
-            refreshCountryListUI(sidebarTabPane);
-        }
-        updateMultiUnitNodes();
+        if (mapUpdateTimer) clearTimeout(mapUpdateTimer);
+        mapUpdateTimer = setTimeout(() => {
+            mapUpdateTimer = null;
+            cacheLoadedCountryNames(false);
+            checkAndSetUnits();
+            countryListDirty = true;
+            if (isSidebarTabVisible && sidebarTabPane) {
+                refreshCountryListUI(sidebarTabPane);
+            }
+            updateMultiUnitNodes();
+        }, 100);
     }
 
     function checkAndSetUnits(force = false) {
