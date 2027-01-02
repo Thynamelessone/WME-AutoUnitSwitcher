@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Auto Unit Switcher
 // @namespace    https://github.com/
-// @version      1.0.15
+// @version      1.0.15-beta.1
 // @description  Automatically switches WME units between Metric and Imperial.
 // @author       Thynamelessone
 // @match        https://www.waze.com/*editor*
@@ -20,7 +20,7 @@
 
     const SCRIPT_ID = "WME AUS";
     const SCRIPT_NAME = "WME Auto Unit Switcher";
-    const updateMessage = "Performance Improvements";
+    const updateMessage = "Smoother measure tool conversions during drag";
     const USERSCRIPT_URL = "https://greasyfork.org/en/scripts/607137-wme-auto-unit-switcher";
 
     const STORAGE_KEY = 'wme_auto_unit_switcher_country_rules_v2';
@@ -73,7 +73,8 @@
     let multiUnitObserverInitialized = false;
     let permalinkGuardTimer = null;
     let reselectTimer = null;
-    let multiUnitFlushTimer = null;
+    let badgeRafId = null;
+    let isPointerDragging = false;
     let isSwitchingUnits = false;
     let isApplyingBadges = false;
     let sidebarTabPane = null;
@@ -87,10 +88,6 @@
 
     function getDisplayName() {
         return (SCRIPT_NAME && SCRIPT_NAME.trim()) || (typeof GM_info !== 'undefined' && GM_info.script.name) || 'WME Auto Unit Switcher';
-    }
-
-    function getScriptVersion() {
-        return (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.0.3.beta-2';
     }
 
     function getScriptId() {
@@ -452,9 +449,10 @@
         sdk.Events.on({ eventName: 'wme-map-data-loaded', eventHandler: onMapUpdate });
 
         if (hasWazeWrap && updateMessage && updateMessage.trim() !== "") {
+            const scriptVersion = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '';
             WazeWrap.Interface.ShowScriptUpdate(
                 displayName,
-                getScriptVersion(),
+                scriptVersion,
                 updateMessage,
                 USERSCRIPT_URL || "https://github.com/Thynamelessone/WME-AutoUnitSwitcher",
                 ""
@@ -537,7 +535,7 @@
     }
 
     function flushPendingBadgeElements() {
-        multiUnitFlushTimer = null;
+        badgeRafId = null;
         if (isApplyingBadges || pendingBadgeElements.size === 0) return;
 
         if (!isMultiUnitActiveForCurrentCountry()) {
@@ -561,8 +559,8 @@
 
     function scheduleBadgeBatch(elements) {
         elements.forEach((el) => pendingBadgeElements.add(el));
-        if (multiUnitFlushTimer) return;
-        multiUnitFlushTimer = setTimeout(flushPendingBadgeElements, 60);
+        if (badgeRafId !== null) return;
+        badgeRafId = requestAnimationFrame(flushPendingBadgeElements);
     }
 
     function observeRootForMultiUnit(rootNode) {
@@ -615,6 +613,23 @@
     function setupMultiUnitObserver() {
         if (multiUnitObserverInitialized) return;
         multiUnitObserverInitialized = true;
+
+        document.addEventListener('pointerdown', () => {
+            isPointerDragging = true;
+        }, { passive: true });
+
+        const endPointerDrag = () => {
+            isPointerDragging = false;
+            if (pendingBadgeElements.size > 0) {
+                scheduleBadgeBatch([]);
+            } else if (trackedBadgeElements.size > 0) {
+                scheduleBadgeBatch(Array.from(trackedBadgeElements));
+            }
+        };
+
+        document.addEventListener('pointerup', endPointerDrag, { passive: true });
+        document.addEventListener('pointercancel', endPointerDrag, { passive: true });
+
         observeRootForMultiUnit(document.body);
     }
 
@@ -666,7 +681,9 @@
         const trimmedText = rawText.trim();
         const match = trimmedText.match(/^(\d[\d,]*\.?\d*)\s*(ft|feet|m|meters?|metres?)\b/i);
         if (!match) {
-            removeBadgeFromElement(el);
+            if (!isPointerDragging) {
+                removeBadgeFromElement(el);
+            }
             return;
         }
 
@@ -674,28 +691,32 @@
         const unitToken = match[2].toLowerCase();
 
         if (isNaN(numericVal) || numericVal <= 0) {
-            removeBadgeFromElement(el);
+            if (!isPointerDragging) {
+                removeBadgeFromElement(el);
+            }
             return;
         }
 
         const isFeet = unitToken === 'ft' || unitToken === 'feet';
         const stateKey = `${isFeet ? 'ft' : 'm'}:${numericVal}`;
+        const conversionText = isFeet
+            ? formatConversionFromFeet(numericVal)
+            : formatConversionFromMeters(numericVal);
 
         let badge = el.querySelector('.wme-aus-extra-unit');
-        if (el.dataset.wmeAusVal === stateKey && badge) {
-            trackedBadgeElements.add(el);
-            return;
-        }
-        el.dataset.wmeAusVal = stateKey;
-
         if (!badge) {
             badge = document.createElement('span');
             badge.className = 'wme-aus-extra-unit';
-            badge.style.cssText = 'font-size: 0.9em; opacity: 0.9; font-weight: 500; white-space: nowrap; margin-left: 4px;';
+            badge.style.cssText = 'font-size: 0.9em; opacity: 0.9; font-weight: 500; white-space: nowrap; margin-left: 4px; display: inline;';
+            el.appendChild(badge);
+        } else if (el.lastElementChild !== badge) {
             el.appendChild(badge);
         }
 
-        badge.textContent = isFeet ? formatConversionFromFeet(numericVal) : formatConversionFromMeters(numericVal);
+        if (badge.textContent !== conversionText) {
+            badge.textContent = conversionText;
+        }
+        el.dataset.wmeAusVal = stateKey;
         trackedBadgeElements.add(el);
     }
 
@@ -1105,7 +1126,7 @@
     // --- UI & Sidebar Registration (SDK) ---
 
     function buildUIElement(displayName) {
-        const version = getScriptVersion();
+        const version = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '';
 
         const container = document.createElement('div');
         container.id = 'wme-aus-container';
